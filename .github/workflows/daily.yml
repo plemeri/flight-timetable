@@ -1,0 +1,73 @@
+# Rebuild timetable.json every day from adsb.lol flight history (ODbL) and publish it on the `data` branch.
+# Each day of history (~3.7 GB, streamed) is turned into legs once and kept in the Actions cache,
+# so a daily run only processes the newest day.
+name: daily timetable
+
+on:
+  schedule:
+    - cron: '0 6 * * *'   # 06:00 UTC = 15:00 KST; adsb.lol has published the previous day by then (missing days are skipped)
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Days of history to use'
+        default: '7'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: timetable
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install orjson
+
+      - name: Restore per-day legs
+        uses: actions/cache/restore@v4
+        with:
+          path: legs
+          key: legs-${{ github.run_id }}
+          restore-keys: legs-
+
+      - name: Build timetable
+        run: |
+          mkdir -p public legs
+          sh scripts/timetable/refresh.sh "${{ inputs.days || '7' }}" "$GITHUB_WORKSPACE/legs"
+          python3 - <<'PY'
+          import json
+          t = json.load(open('public/timetable.json'))
+          n = sum(len(v) for v in t['ap'].values())
+          print(f"{t['from']} .. {t['to']}: {len(t['ap'])} airports, {n} flights")
+          assert len(t['ap']) > 300 and n > 10000, 'timetable looks too small'
+          PY
+          ls -l legs public
+
+      - name: Save per-day legs
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: legs
+          key: legs-${{ github.run_id }}
+
+      - name: Publish to the data branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir out && cp public/timetable.json out/ && cd out
+          RANGE=$(python3 -c "import json; t=json.load(open('timetable.json')); print(t['from'], '..', t['to'])")
+          git init -q -b data
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add timetable.json
+          git commit -q -m "Timetable $RANGE (adsb.lol, ODbL)"
+          git push -f -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
