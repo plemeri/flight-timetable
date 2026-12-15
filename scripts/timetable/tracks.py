@@ -27,6 +27,7 @@ MAX_VARIANTS = 3
 TOL_KM = 8             # simplification tolerance
 MODE_KM = 120          # flights further than this (mean) from the usual way flew another way
 MODE_SAMPLE = 60
+BIN_SHARE = 0.2       # a bin needs this share of the route's flights seen in it
 STRAIGHT_KM = 20       # a track never further than this from the great circle is the great circle
 EARTH = 6371
 
@@ -36,9 +37,13 @@ def med(vals):
 
 
 def median_of(shapes):
+    """Bin by bin median. A bin only a few of the flights were seen in (coverage islands far out at sea, often a
+    flight that went another way) is left as a gap, so it can't bend the whole route towards it."""
+    need = max(2, math.ceil(BIN_SHARE * len(shapes))) if len(shapes) > 2 else 1
     out = []
     for k in range(BINS - 1):
-        out.append(med([s[k] for s in shapes if s[k] is not None]))
+        v = [s[k] for s in shapes if s[k] is not None]
+        out.append(med(v) if len(v) >= need else None)
     return out
 
 
