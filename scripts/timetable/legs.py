@@ -30,6 +30,10 @@ FAR_DEG = 25           # (track within this many degrees of the airport, distanc
 AFTER_S = 6 * 3600     # a leg first seen high within this long of a landing may start at that airport
 GAP_S = 1800           # a gap this long (or readsb's new-leg flag) starts a new leg
 CLIMB_FPM = 1800       # used to back out the takeoff time when the first point is already airborne
+REACH_KM = 60          # a leg's landing taken from the aircraft's next takeoff at X: X within this of where it was
+TURN_MIN = 20          # last seen, plus this far per minute (KM_PER_MIN) of the time before that takeoff,
+KM_PER_MIN = 15        # less a turnaround of TURN_MIN
+NEAR_PAIR_KM = 120     # two airports this close can't be told apart by a descent seen from far off
 BINS = 64              # a leg's shape: cross-track at k/BINS of the way, k = 1..BINS-1
 BIN_GAP_KM = 350       # a bin between two points further apart than this along the way is left empty
 MIN_SHAPE_KM = 150     # shorter legs fly the great circle closely enough: no shape
@@ -117,12 +121,24 @@ def legs_of(raw):
 
     prev = None   # (airport, time) of the last landing seen
 
+    segcs = ''    # the callsign the aircraft sent during the current stretch (cs_now can be left over from the one before)
+    seq = []      # every flown stretch in order: (row or None, callsign, arr, landing_unix, last point seen (lat, lon, unix))
+
     def close(L):
-        nonlocal prev
+        nonlocal prev, segcs
         if L and L[3]:
             prev = (L[3], L[4] or L[7])
-        if L and L[1] and L[0] and AIRLINE.match(L[0]):
-            out.append((L[0], L[1], int(t0 + L[2]), L[3] or '-', int(t0 + L[4]) if L[3] else 0, typ, reg))
+        if not L:
+            return
+        last = (L[5][0], L[5][1], t0 + L[5][3]) if L[5] else None
+        if L[1] and L[0] and AIRLINE.match(L[0]):
+            row = (L[0], L[1], int(t0 + L[2]), L[3] or '-', int(t0 + L[4]) if L[3] else 0, typ, reg)
+            out.append(row)
+            seq.append((row, L[0], L[3], int(t0 + L[4]) if L[3] else 0, last))
+        elif L[5]:
+            # flown, but its takeoff wasn't seen (first seen high, often after a stretch with no receiver): kept so
+            # the leg before it is not taken to have flown on to wherever this aircraft next took off from
+            seq.append((None, segcs, L[3], int(t0 + L[4]) if L[3] else 0, last))
 
     for p in d.get('trace', ()):
         t, lat, lon, alt, flags, det = p[0], p[1], p[2], p[3], p[6], p[8]
@@ -140,6 +156,7 @@ def legs_of(raw):
                     leg[3], leg[4] = ap, tt + max(al, 0) / CLIMB_FPM * 60
             close(leg)
             leg = [cs_now, None, 0, None, 0, None, False, t]
+            segcs = ''
             r = reach(alt) if alt != 'ground' else 0
             ap = None
             if r and (p[7] is None or p[7] >= 0):     # climbing (or no rate): a takeoff seen late
@@ -153,6 +170,8 @@ def legs_of(raw):
                 # first seen high, but this aircraft last landed there: it took off from there
                 leg[1], leg[2] = prev[0], t - min(max(alt, 0), 30000) / CLIMB_FPM * 60
         leg[7] = t
+        if det and det.get('flight'):
+            segcs = cs_now
         if not leg[0] and cs_now:
             leg[0] = cs_now
         if det and det.get('flight') and leg[1] and t - leg[2] <= 1200:
@@ -165,7 +184,11 @@ def legs_of(raw):
                     leg[3], leg[4] = ap, t
                     close(leg)
                     leg = [cs_now, None, 0, None, 0, None, True, t]
+                    segcs = ''
                     continue
+            if leg[5] and not leg[1]:
+                # down on the ground after flying a stretch whose takeoff wasn't seen
+                seq.append((None, segcs, nearest(lat, lon), int(t0 + t), (leg[5][0], leg[5][1], t0 + leg[5][3])))
             leg[6] = True
             leg[5] = None
             leg[1], leg[2] = None, 0
@@ -188,10 +211,41 @@ def legs_of(raw):
         if ap and ap != leg[1]:
             leg[3], leg[4] = ap, tt + max(al, 0) / CLIMB_FPM * 60
     close(leg)
-    # an aircraft that next takes off from X must have landed at X
-    for i in range(len(out) - 1):
-        if out[i][3] == '-' and out[i + 1][1] != out[i][1] and out[i + 1][2] > out[i][2]:
-            out[i] = out[i][:3] + (out[i + 1][1], 0) + out[i][5:]
+    # A leg whose landing wasn't seen. The same flight seen again later (same callsign, after a stretch out of
+    # receiver range) ends where that stretch ends. Otherwise an aircraft that next takes off from X landed at X,
+    # but only if that takeoff is the very next thing seen of it (no other flight in between: a flight whose
+    # takeoff and landing both went unseen, ICN -> Jeju -> Busan, would merge into ICN -> Busan) and it could
+    # have got there from where it was last seen.
+    fixed = {}
+    for i, (row, cs, arr, landing, last) in enumerate(seq):
+        if row is None or arr:
+            continue
+        same = lambda e: e[0] is None and e[1] in (cs, '')     # a stretch that sent no callsign counts as the same flight
+        j = i + 1
+        while j < len(seq) and same(seq[j]) and not seq[j][2]:
+            last = seq[j][4] or last
+            j += 1
+        if j >= len(seq):
+            continue
+        nxt = seq[j]
+        if nxt[0] is None:
+            if not same(nxt) or not nxt[2] or nxt[2] == row[1]:
+                continue
+            arr, landing = nxt[2], nxt[3]
+            # landed at Y as far as the stretch shows; taking off next from X nearby, it was X (Beijing Capital
+            # and Daxing, Dubai and Fujairah: the descent alone can't tell them apart)
+            if j + 1 < len(seq) and seq[j + 1][0] and seq[j + 1][0][1] in AP and seq[j + 1][0][1] != arr \
+                    and arr in AP and km(*AP[arr], *AP[seq[j + 1][0][1]]) < NEAR_PAIR_KM:
+                arr = seq[j + 1][0][1]
+            fixed[id(row)] = row[:3] + (arr, landing) + row[5:]
+            continue
+        x = nxt[0][1]
+        if x == row[1] or nxt[0][2] <= row[2] or x not in AP:
+            continue
+        if last and km(last[0], last[1], *AP[x]) > REACH_KM + max(0.0, (nxt[0][2] - last[2]) / 60 - TURN_MIN) * KM_PER_MIN:
+            continue
+        fixed[id(row)] = row[:3] + (x, 0) + row[5:]
+    out = [fixed.get(id(r), r) for r in out]
     if not SHAPES:
         return out, []
     shapes = []

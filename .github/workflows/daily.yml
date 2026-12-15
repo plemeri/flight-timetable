@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # the keepalive step at the end
 
 concurrency:
   group: timetable
@@ -76,3 +77,12 @@ jobs:
           git add timetable.json tracks.json tracks
           git commit -q -m "Timetable $RANGE (adsb.lol, ODbL)"
           git push -f -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+
+      - name: Keep the daily schedule alive
+        # GitHub turns off a public repo's schedule after 60 days without repository activity, and the push above goes
+        # to an orphan branch, which may not count. Enabling this workflow through the API resets that count with no
+        # commits (as the keepalive-workflow action does); it runs even when a build fails.
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/daily.yml/enable" && echo "schedule kept on"

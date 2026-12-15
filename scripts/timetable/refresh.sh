@@ -7,6 +7,13 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd); APP=$(cd "$HERE/../.." && pwd)
 N=${1:-7}; W=${2:-/tmp/legs}; mkdir -p "$W" "$APP/public"
 AT="$APP/assets/geo/airport-table.json"
+# legs.py version: when it changes, days kept from an older one are processed again (2: legs no longer merged across
+# unseen flights, 2026-12-16)
+LEGS_VERSION=2
+if [ "$(cat "$W/.legs-version" 2>/dev/null)" != "$LEGS_VERSION" ]; then
+  rm -f "$W"/legs-*.tsv.gz "$W"/shapes-*.tsv.gz
+  echo "$LEGS_VERSION" > "$W/.legs-version"
+fi
 i=1
 while [ $i -le "$N" ]; do
   D=$(date -u -d "-$i day" +%Y.%m.%d)
