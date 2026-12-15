@@ -8,8 +8,14 @@ github.com/adsblol/globe_history_<year> as split parts (.tar.aa, .tar.ab, ...). 
 
 Nothing is written to disk but the output. One line per leg that starts at a known airport:
   callsign  dep_icao  takeoff_unix  arr_icao_or_-  landing_unix_or_0  type  registration
+
+With a second argument (a path), each leg flown between two different known airports also gets its shape written
+there (gzip), for tracks.py: where the aircraft was, sideways of the great circle, at fixed fractions of the way.
+  callsign  dep_icao  arr_icao  takeoff_unix  x_1,...,x_63
+  x_k  km left (+) or right (-) of the great circle dep -> arr where the aircraft passed k/64 of the way along it;
+       empty where it wasn't seen (no receiver over the ocean, the trace cut at midnight)
 """
-import gzip, math, re, sys, tarfile
+import gzip, math, os, re, sys, tarfile
 from multiprocessing import Pool
 
 import orjson
@@ -24,6 +30,10 @@ FAR_DEG = 25           # (track within this many degrees of the airport, distanc
 AFTER_S = 6 * 3600     # a leg first seen high within this long of a landing may start at that airport
 GAP_S = 1800           # a gap this long (or readsb's new-leg flag) starts a new leg
 CLIMB_FPM = 1800       # used to back out the takeoff time when the first point is already airborne
+BINS = 64              # a leg's shape: cross-track at k/BINS of the way, k = 1..BINS-1
+BIN_GAP_KM = 350       # a bin between two points further apart than this along the way is left empty
+MIN_SHAPE_KM = 150     # shorter legs fly the great circle closely enough: no shape
+SHAPE_STEP_S = 60
 
 AP = {}
 GRID = {}
@@ -97,12 +107,13 @@ def legs_of(raw):
     try:
         d = orjson.loads(gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw)
     except Exception:
-        return []
+        return [], []
     t0 = d.get('timestamp') or 0
     typ, reg = d.get('t') or '-', d.get('r') or '-'
     out = []
     leg = None   # [callsign, dep, takeoff, arr, landing, lastAir(lat,lon,alt,t,track,vrate), sawGround, lastT]
     cs_now = ''
+    pts = []      # (t, lat, lon) of every airborne point, for the shapes
 
     prev = None   # (airport, time) of the last landing seen
 
@@ -162,6 +173,7 @@ def legs_of(raw):
             continue
         if not isinstance(alt, (int, float)):
             continue
+        pts.append((t, lat, lon))
         if leg[6] and not leg[1]:
             # first airborne point after being on the ground: takeoff where the ground roll was
             g = leg[8] if len(leg) > 8 else (lat, lon, t)
@@ -180,16 +192,77 @@ def legs_of(raw):
     for i in range(len(out) - 1):
         if out[i][3] == '-' and out[i + 1][1] != out[i][1] and out[i + 1][2] > out[i][2]:
             out[i] = out[i][:3] + (out[i + 1][1], 0) + out[i][5:]
-    return out
+    if not SHAPES:
+        return out, []
+    shapes = []
+    for i, r in enumerate(out):
+        if r[3] == '-' or r[3] not in AP or r[1] == r[3]:
+            continue
+        end = r[4] if r[4] else (out[i + 1][2] if i + 1 < len(out) else float('inf'))
+        tr, last = [], -1e9
+        for t, lat, lon in pts:           # thinned to a point a minute or more apart (~15 km)
+            if r[2] <= t0 + t <= end and t - last >= SHAPE_STEP_S:
+                tr.append((lat, lon))
+                last = t
+        sh = shape(AP[r[1]], AP[r[3]], tr)
+        if sh:
+            shapes.append((r[0], r[1], r[3], r[2], sh))
+    return out, shapes
 
 
-def init(path):
+def _v(lat, lon):
+    a, o = math.radians(lat), math.radians(lon)
+    return (math.cos(a) * math.cos(o), math.cos(a) * math.sin(o), math.sin(a))
+
+
+def shape(dep, arr, track):
+    """Cross-track (km, + = left) at k/BINS of the great circle dep -> arr, from the points seen; '' where unseen."""
+    A, B = _v(*dep), _v(*arr)
+    dot = sum(a * b for a, b in zip(A, B))
+    D = math.acos(max(-1.0, min(1.0, dot)))
+    if D * 6371 < MIN_SHAPE_KM or len(track) < 4:
+        return None
+    N = (A[1] * B[2] - A[2] * B[1], A[2] * B[0] - A[0] * B[2], A[0] * B[1] - A[1] * B[0])
+    n = math.sqrt(sum(c * c for c in N))
+    N = tuple(c / n for c in N)
+    C = (N[1] * A[2] - N[2] * A[1], N[2] * A[0] - N[0] * A[2], N[0] * A[1] - N[1] * A[0])   # towards B, at A
+    sx = []
+    for lat, lon in track:
+        P = _v(lat, lon)
+        pa, pc, pn = sum(p * q for p, q in zip(P, A)), sum(p * q for p, q in zip(P, C)), sum(p * q for p, q in zip(P, N))
+        sx.append((math.atan2(pc, pa) / D, math.asin(max(-1.0, min(1.0, pn))) * 6371))
+    gap = BIN_GAP_KM / (D * 6371)
+    xs = [''] * (BINS - 1)
+    got = 0
+    for (s0, x0), (s1, x1) in zip(sx, sx[1:]):
+        if s1 == s0 or abs(s1 - s0) > gap:
+            continue
+        lo, hi = min(s0, s1), max(s0, s1)
+        for k in range(max(1, math.ceil(lo * BINS)), min(BINS - 1, math.ceil(hi * BINS) - 1) + 1):
+            if not xs[k - 1]:
+                f = k / BINS
+                xs[k - 1] = str(int(round(x0 + (x1 - x0) * (f - s0) / (s1 - s0))))
+                got += 1
+    # a leg that went somewhere else entirely (a wrong arrival guess) is no shape of this route
+    if got < (BINS - 1) // 5 or any(x and abs(int(x)) > 0.4 * D * 6371 + 300 for x in xs):
+        return None
+    return ','.join(xs)
+
+
+SHAPES = False
+
+
+def init(path, shapes=False):
+    global SHAPES
+    SHAPES = shapes
     load_airports(path)
 
 
 def main():
     path = sys.argv[1]
-    load_airports(path)
+    spath = sys.argv[2] if len(sys.argv) > 2 else None
+    init(path, bool(spath))
+    sf = gzip.open(spath + '.tmp', 'wt') if spath else None
     tf = tarfile.open(fileobj=sys.stdin.buffer, mode='r|')
     w = sys.stdout.write
     n = 0
@@ -199,12 +272,19 @@ def main():
             if m.isfile() and 'trace_full_' in m.name:
                 yield tf.extractfile(m).read()
 
-    with Pool(3, initializer=init, initargs=(path,)) as pool:
-        for rows in pool.imap_unordered(legs_of, gen(), chunksize=64):
+    ns = 0
+    with Pool(3, initializer=init, initargs=(path, bool(spath))) as pool:
+        for rows, shapes in pool.imap_unordered(legs_of, gen(), chunksize=64):
             for r in rows:
                 w('\t'.join(map(str, r)) + '\n')
                 n += 1
-    print(f'legs {n}', file=sys.stderr)
+            for r in shapes:
+                sf.write('\t'.join(map(str, r)) + '\n')
+                ns += 1
+    if sf:
+        sf.close()
+        os.replace(spath + '.tmp', spath)
+    print(f'legs {n}, shapes {ns}', file=sys.stderr)
 
 
 if __name__ == '__main__':

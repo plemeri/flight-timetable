@@ -1,4 +1,4 @@
-# Rebuild timetable.json every day from adsb.lol flight history (ODbL) and publish it on the `data` branch.
+# Rebuild timetable.json and the route tracks every day from adsb.lol flight history (ODbL) and publish them on the `data` branch.
 # Each day of history (~3.7 GB, streamed) is turned into legs once and kept in the Actions cache,
 # so a daily run only processes the newest day.
 name: daily timetable
@@ -49,7 +49,12 @@ jobs:
           n = sum(len(v) for v in t['ap'].values())
           print(f"{t['from']} .. {t['to']}: {len(t['ap'])} airports, {n} flights")
           assert len(t['ap']) > 300 and n > 10000, 'timetable looks too small'
+          k = json.load(open('public/tracks.json'))
+          r = sum(len(v) for v in k['ap'].values())
+          print(f"tracks: {len(k['ap'])} airports, {r} routes")
+          assert len(k['ap']) > 300 and r > 5000, 'tracks look too small'
           PY
+          du -sh public/tracks public/tracks.json
           ls -l legs public
 
       - name: Save per-day legs
@@ -63,11 +68,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir out && cp public/timetable.json out/ && cd out
+          mkdir out && cp -r public/timetable.json public/tracks.json public/tracks out/ && cd out
           RANGE=$(python3 -c "import json; t=json.load(open('timetable.json')); print(t['from'], '..', t['to'])")
           git init -q -b data
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add timetable.json
+          git add timetable.json tracks.json tracks
           git commit -q -m "Timetable $RANGE (adsb.lol, ODbL)"
           git push -f -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
